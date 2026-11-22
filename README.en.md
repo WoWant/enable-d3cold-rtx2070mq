@@ -57,7 +57,7 @@ Any single cause 1–6 blocks D3cold, and cause 7 leads to hard system lockups w
 ```
 /etc/modprobe.d/blacklist-nouveau.conf   blacklist nouveau
 /etc/modprobe.d/nvidia.conf              RTD3 + GpuInitOnProbe + modeset=0 + blacklist i2c/ucsi
-/usr/local/sbin/nvidia-rtd3-rebind       re-probe GPU + remove .1/.2/.3 + 3000 ms bridge delay
+/usr/local/sbin/nvidia-rtd3-rebind       re-probe GPU + wait for nvidia + remove .1/.2/.3
 /etc/systemd/system/nvidia-rtd3.service  run re-probe before display-manager
 /usr/lib/systemd/system-sleep/90-nvidia-d3cold-s3
                                          safe D3cold <-> S3 (deep) transition
@@ -180,6 +180,19 @@ EOF
 sudo tee /usr/local/sbin/nvidia-rtd3-rebind >/dev/null <<'EOF'
 #!/bin/bash
 set -uo pipefail
+
+# After a kernel/driver update, udev may load the nvidia module later than
+# this service starts. Wait for the devices for up to 60 seconds.
+found=0
+for _ in $(seq 1 60); do
+    if compgen -G "/sys/bus/pci/drivers/nvidia/0000:*:*.*" >/dev/null; then
+        found=1
+        break
+    fi
+    sleep 1
+done
+[ "$found" -eq 1 ] || exit 0
+
 for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
     [ -e "$bdf" ] || continue
     dev=$(basename "$bdf")
@@ -200,6 +213,7 @@ for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
 
     echo "$dev" > /sys/bus/pci/drivers/nvidia/unbind 2>/dev/null || true
     echo "$dev" > /sys/bus/pci/drivers/nvidia/bind   2>/dev/null || true
+    sleep 1
     echo auto > "/sys/bus/pci/devices/$dev/power/control" 2>/dev/null || true
 done
 exit 0
@@ -216,6 +230,7 @@ Before=display-manager.service
 Type=oneshot
 ExecStart=/usr/local/sbin/nvidia-rtd3-rebind
 RemainAfterExit=yes
+TimeoutStartSec=120
 
 [Install]
 WantedBy=multi-user.target
@@ -391,6 +406,24 @@ cat /proc/driver/nvidia/gpus/0000:01:00.0/power
 While the GPU is in D3cold, some fields of that file show `?` — this is normal
 (the driver cannot query a powered-off chip).
 
+### If the GPU stays in D0
+
+If `runtime_status` is `active`, `power_state` is `D0`, and `fuser -v
+/dev/nvidia*` is empty, RTD3 did not enable at boot. This usually happens after
+a kernel or driver update: `nvidia-rtd3.service` started before udev loaded the
+`nvidia` module.
+
+Run the re-probe manually:
+
+```bash
+sudo /usr/local/sbin/nvidia-rtd3-rebind
+sleep 15
+cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # suspended
+cat /sys/bus/pci/devices/0000:01:00.0/power_state            # D3cold
+```
+
+`fix-d3cold-freeze.sh` runs the same re-probe at the end.
+
 ## 8. Running games and compute workloads on NVIDIA
 
 ```bash
@@ -465,9 +498,13 @@ sudo reboot
    (`charge_full` 3314 of `charge_full_design` 5280 mAh), `cycle_count = 0`.
    Even with perfect GPU sleep, battery life is limited by wear.
 5. **`nvidia-smi` wakes the GPU** — do not use it to check sleep.
-6. `pcie_aspm=off` and `mem_sleep_default=s2idle` on the kernel command line are
+6. `pcie_aspm=off` and `mem_sleep_default=...` on the kernel command line are
    your pre-existing settings, unrelated to this task; the script does not
    touch them.
+7. **After a kernel or `nvidia-open` update**, `nvidia-rtd3.service` may start
+   before the `nvidia` module is loaded. The helper now waits for the driver
+   for up to 60 seconds. If the GPU still stays in `D0`, run
+   `sudo /usr/local/sbin/nvidia-rtd3-rebind` and wait 15 seconds.
 
 ## 11. Repository files
 

@@ -184,6 +184,19 @@ cat > /usr/local/sbin/nvidia-rtd3-rebind <<'EOF'
 #    0 мс задержкой и не вызывало клин BIOS \_SB.PCI0.PGON (AE_AML_LOOP_TIMEOUT).
 # 3) Ставит задержку автосна корневого порта PCIe 3000 мс (защита от дребезга PGOF->PGON).
 set -uo pipefail
+
+# После обновления ядра/драйвера udev может загрузить модуль nvidia позже,
+# чем стартует этот сервис. Ждём появления устройств до 60 секунд.
+found=0
+for _ in $(seq 1 60); do
+    if compgen -G "/sys/bus/pci/drivers/nvidia/0000:*:*.*" >/dev/null; then
+        found=1
+        break
+    fi
+    sleep 1
+done
+[ "$found" -eq 1 ] || exit 0
+
 for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
     [ -e "$bdf" ] || continue
     dev=$(basename "$bdf")
@@ -204,6 +217,7 @@ for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
 
     echo "$dev" > /sys/bus/pci/drivers/nvidia/unbind 2>/dev/null || true
     echo "$dev" > /sys/bus/pci/drivers/nvidia/bind   2>/dev/null || true
+    sleep 1
     echo auto > "/sys/bus/pci/devices/$dev/power/control" 2>/dev/null || true
 done
 exit 0
@@ -220,6 +234,7 @@ Before=display-manager.service
 Type=oneshot
 ExecStart=/usr/local/sbin/nvidia-rtd3-rebind
 RemainAfterExit=yes
+TimeoutStartSec=120
 
 [Install]
 WantedBy=multi-user.target

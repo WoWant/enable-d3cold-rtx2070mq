@@ -41,6 +41,7 @@ set -euo pipefail
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m  !!\033[0m %s\n' "$*"; }
 
 info "1/5  Обновление /etc/modprobe.d/nvidia.conf (блокировка i2c_nvidia_gpu и ucsi_ccg)"
 cat > /etc/modprobe.d/nvidia.conf <<'EOF'
@@ -81,10 +82,22 @@ EOF
 udevadm control --reload
 ok "/etc/udev/rules.d/80-nvidia-pm.rules"
 
-info "3/5  Обновление /usr/local/sbin/nvidia-rtd3-rebind"
+info "3/5  Обновление /usr/local/sbin/nvidia-rtd3-rebind и nvidia-rtd3.service"
 cat > /usr/local/sbin/nvidia-rtd3-rebind <<'EOF'
 #!/bin/bash
 set -uo pipefail
+
+# После обновления ядра/драйвера udev может загрузить модуль nvidia позже,
+# чем стартует этот сервис. Ждём появления устройств до 60 секунд.
+found=0
+for _ in $(seq 1 60); do
+    if compgen -G "/sys/bus/pci/drivers/nvidia/0000:*:*.*" >/dev/null; then
+        found=1
+        break
+    fi
+    sleep 1
+done
+[ "$found" -eq 1 ] || exit 0
 
 for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
     [ -e "$bdf" ] || continue
@@ -111,12 +124,31 @@ for bdf in /sys/bus/pci/drivers/nvidia/0000:*:*.*; do
     # 4. Re-probe драйвера nvidia из контекста процесса (обход бага nullfs ядра 7.3)
     echo "$dev" > /sys/bus/pci/drivers/nvidia/unbind 2>/dev/null || true
     echo "$dev" > /sys/bus/pci/drivers/nvidia/bind   2>/dev/null || true
+    sleep 1
     echo auto > "/sys/bus/pci/devices/$dev/power/control" 2>/dev/null || true
 done
 exit 0
 EOF
 chmod 755 /usr/local/sbin/nvidia-rtd3-rebind
-ok "/usr/local/sbin/nvidia-rtd3-rebind"
+
+cat > /etc/systemd/system/nvidia-rtd3.service <<'EOF'
+[Unit]
+Description=Re-probe NVIDIA GPU to enable runtime D3 (RTD3)
+After=multi-user.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nvidia-rtd3-rebind
+RemainAfterExit=yes
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable nvidia-rtd3.service >/dev/null 2>&1 || true
+ok "/usr/local/sbin/nvidia-rtd3-rebind + nvidia-rtd3.service"
 
 info "4/5  Добавление sleep-хука /usr/lib/systemd/system-sleep/90-nvidia-d3cold-s3"
 cat > /usr/lib/systemd/system-sleep/90-nvidia-d3cold-s3 <<'EOF'
@@ -175,7 +207,16 @@ for fn in 1 2 3; do
     fi
 done
 modprobe -r ucsi_ccg i2c_nvidia_gpu 2>/dev/null || true
-echo auto > /sys/bus/pci/devices/0000:01:00.0/power/control 2>/dev/null || true
+
+info "Re-probe NVIDIA (включает RTD3 после обновления ядра/драйвера)"
+/usr/local/sbin/nvidia-rtd3-rebind
+sleep 15
+status=$(cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status 2>/dev/null || echo '?')
+state=$(cat /sys/bus/pci/devices/0000:01:00.0/power_state 2>/dev/null || echo '?')
+printf '     runtime_status=%s power_state=%s\n' "$status" "$state"
+if [ "$status" != "suspended" ]; then
+    warn "GPU пока active. Подождите ещё 15 секунд и проверьте снова."
+fi
 
 mkinitcpio -P
 ok "initramfs пересобран, неиспользуемые функции 01:00.1/.2/.3 отключены"
