@@ -6,8 +6,8 @@
 #  в D3cold (полное обесточивание, 0 Вт) на гибридном ноутбуке
 #  Intel UHD 630 + NVIDIA под Arch Linux + KDE Plasma Wayland.
 #
-#  Проверено на: MSI P65, Arch Linux (kernel 7.3.4), nvidia-open 620.70.06,
-#                KDE Plasma 6.8.1 Wayland, SDDM.
+#  Профиль RTD3 + KMS проверен на MSI P65, Arch Linux 7.3.9,
+#  nvidia-open 620.85.02, KDE Plasma Wayland, SDDM.
 #
 #  Скрипт меняет драйвер GPU (nouveau -> nvidia-open) и настройки загрузки,
 #  поэтому после выполнения ОБЯЗАТЕЛЬНА перезагрузка.
@@ -66,7 +66,7 @@ NVIDIA_BDF="$(find_gpu 0x10de || true)"
 info "Intel GPU:  $INTEL_BDF"
 info "NVIDIA GPU: $NVIDIA_BDF"
 
-# Встроенный экран (eDP) должен быть на Intel, иначе modeset=0 оставит без дисплея.
+# Встроенный экран должен быть на Intel: KWin и SDDM используют только Intel.
 EDP_ON_INTEL=0
 for conn in /sys/class/drm/card*-eDP-*; do
     [ -e "$conn/status" ] || continue
@@ -105,7 +105,11 @@ fi
 # ---------------------------------------------------------------------------
 info "Шаг 2/11: установка драйвера nvidia-open и утилит"
 # ---------------------------------------------------------------------------
-pkgs=(nvidia-open nvidia-utils nvidia-settings nvidia-prime vulkan-intel)
+driver=nvidia-open
+if pacman -Q nvidia-open-dkms >/dev/null 2>&1; then
+    driver=nvidia-open-dkms
+fi
+pkgs=("$driver" nvidia-utils nvidia-settings nvidia-prime vulkan-intel)
 if pacman -Si lib32-nvidia-utils >/dev/null 2>&1; then
     pkgs+=(lib32-nvidia-utils lib32-vulkan-intel)
 else
@@ -114,7 +118,7 @@ fi
 pacman -S --needed --noconfirm "${pkgs[@]}"
 ok "установлено: ${pkgs[*]}"
 
-if pacman -Q linux-zen >/dev/null 2>&1; then
+if [ "$driver" = nvidia-open ] && pacman -Q linux-zen >/dev/null 2>&1; then
     warn "Установлено ядро linux-zen, а nvidia-open собран только под linux."
     warn "Для linux-zen поставьте nvidia-open-dkms (плюс linux-zen-headers)."
 fi
@@ -157,13 +161,10 @@ ok "старые правки удалены"
 info "Шаг 6/11: параметры драйвера NVIDIA"
 # ---------------------------------------------------------------------------
 cat > /etc/modprobe.d/nvidia.conf <<'EOF'
-# NVreg_DynamicPowerManagement=0x01 : Coarse-grained RTD3 (Turing, без VRAM self-refresh)
-# NVreg_GpuInitOnProbe=0            : драйвер 620.x не инициализирует GPU на probe
-#                                     и не держит ссылку питания NV_DYNAMIC_PM_COARSE
-# modeset=0 fbdev=0                 : nvidia_drm не открывает GPU через NVKMS
-#                                     (иначе висит ссылка + 1 MiB VRAM)
-options nvidia NVreg_DynamicPowerManagement=0x01 NVreg_GpuInitOnProbe=0
-options nvidia_drm modeset=0 fbdev=0
+# 0x02: драйвер проверяет простой даже при открытом устройстве NVKMS.
+# GpuInitOnProbe=0 откладывает инициализацию GPU; KMS нужен для Wayland на RTX.
+options nvidia NVreg_DynamicPowerManagement=0x02 NVreg_GpuInitOnProbe=0
+options nvidia_drm modeset=1 fbdev=0
 
 # На MSI P65 порт Type-C к NVIDIA не разведён: 01:00.3 всегда падает по тайм-ауту I2C
 blacklist i2c_nvidia_gpu
@@ -239,7 +240,7 @@ TimeoutStartSec=120
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl enable nvidia-rtd3.service >/dev/null 2>&1 || true
+systemctl enable nvidia-rtd3.service
 
 cat > /usr/lib/systemd/system-sleep/90-nvidia-d3cold-s3 <<'EOF'
 #!/bin/sh
@@ -295,7 +296,7 @@ ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c0330"
 # Remove unused NVIDIA USB Type-C UCSI Controller (01:00.3)
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c8000", ATTR{remove}="1"
 
-# Remove unused NVIDIA Audio device (01:00.1, unusable with nvidia_drm modeset=0)
+# Профиль для встроенного экрана: звук через HDMI/DP NVIDIA отключён.
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", ATTR{remove}="1"
 
 # Enable runtime PM for NVIDIA VGA/3D controller devices on driver bind
@@ -438,8 +439,10 @@ cat <<EOF
 
     sudo reboot
 
-После перезагрузки проверяйте ТОЛЬКО так (nvidia-smi будит карту!):
+После перезагрузки дайте карте 15 секунд простоя (nvidia-smi будит карту!):
 
+    cat /sys/module/nvidia/parameters/NVreg_DynamicPowerManagement # 2
+    cat /sys/module/nvidia_drm/parameters/{modeset,fbdev}          # Y, N
     cat /sys/bus/pci/devices/$NVIDIA_BDF/power/runtime_status   # suspended
     cat /sys/bus/pci/devices/$NVIDIA_BDF/power_state            # D3cold
     sudo fuser -v /dev/nvidia*                                  # пусто

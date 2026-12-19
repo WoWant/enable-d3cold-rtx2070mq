@@ -38,25 +38,28 @@ blocked meanwhile.
 
 ### 2.2. The GPU never slept (nvidia-open)
 
-Five independent causes stacked up:
+Causes and safeguards on the MSI P65:
 
 | # | Cause | Fix |
 |---|-------|-----|
-| 1 | On **Turing**, RTD3 is disabled by default (unlike Ampere/Ada) | `NVreg_DynamicPowerManagement=0x01` |
+| 1 | On **Turing**, RTD3 is disabled by default | `NVreg_DynamicPowerManagement=0x02` |
 | 2 | **Linux 7.3 bug** (`kthread` in `nullfs`): the driver cannot read `/sys/.../config` during probe and silently disables RTD3 | re-probe the GPU from process context (unbind/bind) |
-| 3 | **620.x driver**: `NVreg_GpuInitOnProbe=2` (default) initializes the GPU at probe time and **never releases** the `NV_DYNAMIC_PM_COARSE` reference | `NVreg_GpuInitOnProbe=0` |
-| 4 | `nvidia_drm modeset=1` keeps the GPU open through NVKMS (+1 MiB VRAM) | `nvidia_drm modeset=0 fbdev=0` |
-| 5 | Holders of `/dev/nvidia*` (SDDM Xorg greeter, KWin) keep `usage_count` above 0 | Xorg → Intel only; KWin → Mesa/Intel only |
+| 3 | GPU initialization at probe time prevented sleep with `0x01` | Keep `NVreg_GpuInitOnProbe=0` |
+| 4 | With `0x01`, NVKMS kept the GPU open even when `fuser` was empty | `0x02` allows idle sleep with `modeset=1 fbdev=0` |
+| 5 | SDDM and KWin can wake NVIDIA | Xorg → Intel only; KWin → Mesa/Intel only |
 | 6 | KWin 6.8.2 `GpuManager` scans **all** render nodes, including `renderD129` (NVIDIA), and opens `/dev/nvidia*` | `KWIN_RENDER_NODES=/dev/dri/intel-render` |
 | 7 | Unwired Turing PCI functions `01:00.2` (USB xHCI), `01:00.3` (UCSI) and `01:00.1` (Audio) wake the GPU out of `D3cold` on any USB scan (`adb`, `lsusb`, `fwupd`) and on S3 entry with `0 ms` autosuspend delay → `PGOF → PGON` power bounce and a hard BIOS hang in `\_SB.PCI0.PGON` (`AE_AML_LOOP_TIMEOUT`, yellow LED, 100% fans) | Remove `.1/.2/.3` via udev (`ATTR{remove}="1"` per NVIDIA README §21H), `autosuspend_delay_ms=3000` on bridge `00:01.0`, `90-nvidia-d3cold-s3` sleep hook |
 
-Any single cause 1–6 blocks D3cold, and cause 7 leads to hard system lockups when waking from D3cold.
+On the MSI P65 with Linux 7.3.9 and nvidia-open 620.85.02, `0x01` with KMS kept the GPU in D0.
+With `0x02` and KMS we observed `Enabled (fine-grained)`, `Video Memory: Off` and `suspended/D3cold`.
+[Turing with open modules](https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/README/kernel_open.html)
+requires VRAM to power off. The threshold stays at its default (200 MB).
 
 ## 3. Final working configuration
 
 ```
 /etc/modprobe.d/blacklist-nouveau.conf   blacklist nouveau
-/etc/modprobe.d/nvidia.conf              RTD3 + GpuInitOnProbe + modeset=0 + blacklist i2c/ucsi
+/etc/modprobe.d/nvidia.conf              RTD3 + GpuInitOnProbe + modeset=1 + blacklist i2c/ucsi
 /usr/local/sbin/nvidia-rtd3-rebind       re-probe GPU + wait for nvidia + remove .1/.2/.3
 /etc/systemd/system/nvidia-rtd3.service  run re-probe before display-manager
 /usr/lib/systemd/system-sleep/90-nvidia-d3cold-s3
@@ -86,6 +89,13 @@ workarounds removed (`51-nvidia-usb-power.rules`, `71-nvidia-d3hot.rules`,
 
 ## 5. Quick start
 
+**Upgrading an existing setup:** back up `/etc/modprobe.d/nvidia.conf`,
+change only the two `options` lines shown in step 6, run `sudo mkinitcpio -P`
+and boot without test kernel overrides. Verify using section 7. There is no need
+to run the installer again.
+
+For a new installation:
+
 ```bash
 cd ~/Projects/enable_d3cold_rtx2070mq
 sudo bash setup-d3cold.sh
@@ -112,6 +122,9 @@ is behind, the module will not load (that is exactly what happened the first
 time).
 
 ### Step 2. Driver installation
+
+The command below targets stock `linux`. If `nvidia-open-dkms` is already
+installed, keep it instead of `nvidia-open` and check headers for each kernel.
 
 ```bash
 sudo pacman -S --needed nvidia-open nvidia-utils nvidia-settings nvidia-prime \
@@ -159,17 +172,16 @@ The rest were failed experiments that do not affect the result.
 
 ```bash
 sudo tee /etc/modprobe.d/nvidia.conf >/dev/null <<'EOF'
-options nvidia NVreg_DynamicPowerManagement=0x01 NVreg_GpuInitOnProbe=0
-options nvidia_drm modeset=0 fbdev=0
+options nvidia NVreg_DynamicPowerManagement=0x02 NVreg_GpuInitOnProbe=0
+options nvidia_drm modeset=1 fbdev=0
 blacklist i2c_nvidia_gpu
 blacklist ucsi_ccg
 EOF
 ```
 
-- `NVreg_DynamicPowerManagement=0x01` — coarse-grained RTD3 for Turing.
-- `NVreg_GpuInitOnProbe=0` — the driver does not initialize the GPU at probe
-  time and does not hold a power reference.
-- `modeset=0 fbdev=0` — `nvidia_drm` does not open the GPU through NVKMS.
+- `NVreg_DynamicPowerManagement=0x02` — the driver checks for idle even after GPU initialization.
+- `NVreg_GpuInitOnProbe=0` — defer initialization until the GPU is needed.
+- `modeset=1 fbdev=0` — KMS for native Wayland on the RTX without an NVIDIA fbdev console.
 - `blacklist i2c_nvidia_gpu` / `ucsi_ccg` — on the MSI P65 no physical Type-C
   port is wired to the NVIDIA GPU (`01:00.3` otherwise stalls boot with I2C
   timeout errors).
@@ -400,7 +412,9 @@ active):
 
 ```bash
 cat /proc/driver/nvidia/gpus/0000:01:00.0/power
-# Runtime D3 status: Enabled (coarse-grained)
+# Runtime D3 status: Enabled (fine-grained)
+cat /sys/module/nvidia/parameters/NVreg_DynamicPowerManagement  # 2
+cat /sys/module/nvidia_drm/parameters/{modeset,fbdev}           # Y, N
 ```
 
 While the GPU is in D3cold, some fields of that file show `?` — this is normal
@@ -408,21 +422,16 @@ While the GPU is in D3cold, some fields of that file show `?` — this is normal
 
 ### If the GPU stays in D0
 
-If `runtime_status` is `active`, `power_state` is `D0`, and `fuser -v
-/dev/nvidia*` is empty, RTD3 did not enable at boot. This usually happens after
-a kernel or driver update: `nvidia-rtd3.service` started before udev loaded the
-`nvidia` module.
-
-Run the re-probe manually:
+Allow 15–30 seconds of idle time. An empty `fuser` does not exclude kernel clients.
+Check the effective parameters above, displays, memory and logs:
 
 ```bash
-sudo /usr/local/sbin/nvidia-rtd3-rebind
-sleep 15
-cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # suspended
-cat /sys/bus/pci/devices/0000:01:00.0/power_state            # D3cold
+journalctl -b -u nvidia-rtd3.service
+journalctl -b -k -g 'INVALID_LOCK_STATE|Xid|PGON|AE_AML_LOOP_TIMEOUT'
 ```
 
-`fix-d3cold-freeze.sh` runs the same re-probe at the end.
+Do not manually unbind/rebind PCI devices during a graphical session. Reboot after
+`fix-d3cold-freeze.sh`: the service performs the re-probe before graphical login.
 
 ## 8. Running games and compute workloads on NVIDIA
 
@@ -437,26 +446,20 @@ prime-run %command%
 
 - `CUDA`, `OpenCL` and `Vulkan` compute work out of the box: they wake the GPU
   through `/dev/nvidia*` and release it when the process exits.
-- While a program is running, the LED is orange and `runtime_status` is
+- While the GPU is busy, the LED is orange and `runtime_status` is
   `active`. About 10–15 seconds after it exits, the GPU is back to
   `suspended` / `D3cold`.
 
-### Important limitation: native Wayland on NVIDIA
+### Native Wayland and sleep
 
-With `nvidia_drm modeset=0` (required for D3cold), **native Wayland rendering
-on NVIDIA does not work**. Verified: `vkcube --wsi wayland` and `mpv
---gpu-context=wayland` with the NVIDIA ICD crash (the NVIDIA driver needs KMS
-for Wayland dma-buf). KWin is not involved.
-
-What does work:
-- **Xwayland** (the default for Steam/Proton) — OpenGL and Vulkan;
-- `CUDA`/`OpenCL` and any compute;
-- `prime-run <app>` for X11/GLX apps;
-- Vulkan through Xwayland (`vkcube --wsi xcb` on NVIDIA — verified).
-
-If you specifically need a native-Wayland game on NVIDIA: either run it through
-Xwayland (do not enable `PROTON_ENABLE_WAYLAND`), or temporarily set
-`nvidia_drm modeset=1` (the GPU will not enter D3cold in that session).
+`prime-run vkcube --wsi wayland` works. Verify that the RTX is selected, close the
+window and repeat the D3cold checks in section 7. This does not test Proton.
+Repeat after S3 (`deep`). Before one successful S3 cycle the driver logged
+`NV_ERR_INVALID_LOCK_STATE` (similar report: [NVIDIA #1677](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1677)).
+D3cold was restored after resume. In case of freezes, Xid or GPU failure,
+restore `NVreg_DynamicPowerManagement=0x01` and `modeset=0` in `nvidia.conf`,
+remove boot command-line overrides, run `sudo mkinitcpio -P` and reboot.
+Keep the other fixes.
 
 ## 9. Rollback
 
@@ -485,10 +488,8 @@ sudo reboot
 
 ## 10. Important caveats
 
-1. **External monitors on the NVIDIA ports** (HDMI/DP on the card itself) will
-   not work with `nvidia_drm modeset=0`. If you need them, set `modeset=1`
-   (and the GPU will most likely stop entering D3cold while a monitor is
-   attached).
+1. **External monitors** are untested. KWin is restricted to Intel and NVIDIA
+   HDMI/DP audio is disabled. The GPU stays active while driving a display.
 2. **`linux-zen`**: `nvidia-open` is built for the `linux` kernel only. For
    `linux-zen`, install `nvidia-open-dkms` + `linux-zen-headers` (otherwise
    there will be no NVIDIA driver in zen, and nouveau is already blacklisted).
@@ -503,10 +504,12 @@ sudo reboot
    touch them.
 7. **After a kernel or `nvidia-open` update**, `nvidia-rtd3.service` may start
    before the `nvidia` module is loaded. The helper now waits for the driver
-   for up to 60 seconds. If the GPU still stays in `D0`, run
-   `sudo /usr/local/sbin/nvidia-rtd3-rebind` and wait 15 seconds.
+   for up to 60 seconds. If the GPU stays in `D0`, see section 7.
 
 ## 11. Repository files
+
+`fix_rtd3.sh` and `enable_d3cold.sh` are historical. Do not run them:
+they overwrite the new profile. `setup-d3cold.sh` preserves an installed `nvidia-open-dkms`.
 
 | File | Purpose |
 |------|---------|
